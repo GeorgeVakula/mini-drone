@@ -74,7 +74,7 @@ Notes:
 
 ---
 
-# Stage 2 — Future Migration to SPI
+# Stage 2 — Optional SPI Configuration
 
 Later MPU6500 can switch to SPI without PCB redesign.
 
@@ -91,45 +91,3 @@ Advantages:
 - reduced I2C timing conflicts
 - better scalability for higher update rates
 - preserved PCB layout
-
----
-
-# UART Usage
-
-## Current Stage
-
-```text
-GPIO44 RX ← ELRS receiver
-GPIO43 TX → telemetry/debug
-```
-
-## Future Multi-Level Architecture
-
-```text
-GPIO44 RX ← ESP32-C3 high-level controller
-GPIO43 TX → telemetry/state data to ESP32-C3
-```
-
-ESP32-S3 remains the low-level stabilization core.
-
----
-
-# Reserved Philosophy
-
-ESP32-S3 lower level should contain only:
-
-- IMU
-- barometer
-- stabilization
-- mixer
-- motor control
-- fast communication
-
-High-level features should later move to ESP32-C3:
-
-- logging
-- SD card
-- telemetry processing
-- failsafe logic
-- optical flow
-- state analysis
