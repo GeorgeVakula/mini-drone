@@ -39,7 +39,7 @@ The MPU6500 is routed in a hybrid way to support:
 
 - initial operation over I2C
 - later migration to SPI
-- no PCB rewiring required
+- PCB rewiring required
 
 ### Shared Routing
 
