@@ -10,6 +10,7 @@ This document describes the main hardware components used in the current Mini Dr
 
 ## ESP32-S3 SuperMini
 ![ESP32-S3](images/esp32s3.png)
+<img src="images/mpu6500.png" width="250">
 
 Main processing unit of the drone.
 
