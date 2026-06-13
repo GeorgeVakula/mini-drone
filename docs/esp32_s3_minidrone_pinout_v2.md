@@ -15,8 +15,8 @@
 | 12 | MPU6500 SDA/SDI |
 | 13 | MPU6500 AD0/SD0 |
 | 3 | MPU6500 NCS |
-| GPIO44 (RX) | ELRS / ESP32-C3 input |
-| GPIO43 (TX) | Telemetry / ESP32-C3 output |
+| GPIO44 (RX) | ELRS |
+| GPIO43 (TX) | Telemetry |
 
 ---
 
