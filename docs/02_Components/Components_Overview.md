@@ -9,8 +9,8 @@ This document describes the main hardware components used in the current Mini Dr
 # Flight Controller
 
 ## ESP32-S3 SuperMini
-![ESP32-S3](images/esp32s3.png)
-<img src="images/mpu6500.png" width="250">
+
+<img src="images/esp32s3.png" width="300">
 
 Main processing unit of the drone.
 
@@ -34,6 +34,8 @@ Requires 4 RMT channels to operate motors.
 
 # Radio Receiver 2.4 GHz
 
+<img src="images/elrs24.png" width="300">
+
 ## ExpressLRS (ELRS)
 
 Provides low-latency communication between the pilot and the drone.
@@ -50,6 +52,8 @@ UART communication by CRSF protocol
 ---
 
 # Inertial Measurement Unit (IMU)
+
+<img src="images/mpu6500.png" width="300">
 
 ## MPU6500
 
@@ -78,6 +82,8 @@ Rewire to SPI communication.
 
 # Barometric Sensor
 
+<img src="images/baro280.png" width="300">
+
 ## BMP280
 
 Measures atmospheric pressure.
@@ -96,6 +102,8 @@ I2C
 
 # Electronic Speed Controllers (ESC)
 
+<img src="images/hakrc15.png" width="300">
+
 ## 4-in-1 Brushless Motor Controller
 
 ### Responsibilities
@@ -110,6 +118,8 @@ DShot150
 ---
 
 # Motors
+
+<img src="images/motors1503.png" width="300">
 
 ## 1503 Brushless Motors
 
@@ -133,6 +143,8 @@ Lift generation and rotational axis control.
 * DC-DC Converter Mini360
 * PDB +5V / +3.3V / GND
 
+<img src="images/mini360.png" width="300">
+
 ### Function
 
 Power supplying control and power circuits.
@@ -150,6 +162,8 @@ Frame and STL section.
 ---
 
 # Propellers
+
+<img src="images/propellers.png" width="300">
 
 Provide aerodynamic thrust and opposite direction torque self-compensation.
 
