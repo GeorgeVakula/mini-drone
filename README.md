@@ -2,7 +2,7 @@
 
 Educational and experimental mini-drone project based on ESP32-S3, ELRS/CRSF radio input, MPU6500 IMU, Quad X mixer and DShot motor control.
 
-![Mini Drone](MiniDroneFree.png)
+![Mini Drone](images/MiniDroneSideView.jpg)
 
 This repository describes the current MVP version: a minimal flight-control core intended for basic stabilization experiments, radio control, motor mixing and gradual development into a reproducible STEM/DIY platform.
 
