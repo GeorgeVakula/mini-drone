@@ -2,24 +2,6 @@
 #include "driver/rmt.h" // Legacy RMT for motor control
 #include <Wire.h>       // I2C protocol
 
-/*
-=====================================================
- ВАЖНО:
- - Логика работы не переписывалась.
- - Имена переменных и функций сохранены.
- - Комментарии сохранены, если они не мешали пониманию.
- - Добавлены только разделители и пояснения для будущего переноса в .h/.cpp.
-
- Предлагаемое будущее разбиение:
- - RadioInput      : CRSF / ELRS приём и нормализация каналов
- - FlightState     : ARM / DISARMED / будущие режимы поведения
- - MotorMixer      : QuadMixer и структура MixerResult
- - DshotRmt        : низкоуровневая отправка DShot через RMT
- - MotorCore       : плавный переход текущих команд к целевым
- - DroneCore.ino   : setup(), loop(), общая связка модулей
-=====================================================
-*/
-
 // =====================================================
 // 1. COMMON PROJECT CONFIG
 // =====================================================
@@ -31,14 +13,6 @@ uint32_t lastLoopMicros = 0;
 // ================= Dshot CONFIG =================
 #define MOTOR_COUNT 4 // total motor quantity
 #define DSHOT_BITS 16
-
-// периодичность вызова ядра в виде константы.
-// в настоящее время не используется
-// #define d_Core 5 //мс
-// ограничение максимального изменения для моторов за один проход моторного ядра
-// может пересматриваться
-// одпускается возможность использования вместе с периодом вызова ядра  d_Core
-// #define MOTOR_CORE_MAX_STEP 5
 
 // ================= I2C / IMU CONFIG =================
 #define I2C_SDA_PIN 8
@@ -565,16 +539,6 @@ void calculateHorizonError(
     yawError   = angleErrorDeg(targetYaw, state.yaw);
 }
 
-//int32_t calculateDynamicStabLimit(int32_t throttle) {
-//    int32_t dynamicStabLimit = throttle / 3;
-
- //   if (dynamicStabLimit < 0) {
- //       dynamicStabLimit = 0;
-//    }
-
-//    return dynamicStabLimit;
-//}
-
 StabilizerOutput calculateStabilization(const SensorState &state) {
     StabilizerOutput out;
 
@@ -747,35 +711,6 @@ void QuadMixer(
         );
     }
 }
-
-// версия TO-DO
-// планируется максимально упростить работу цепочки,
-// избавившись от расчета времени и ограничив максимально допустимое изменение за один шаг рабочего цикла loop
-
-/*
-RadioInput ───────────────┐
-                          │
-Stabilization / Sensors ──┤
-                          ↓
-CommandRouter / Normalizer
-  принимает:
-    - команды от радио
-    - команды стабилизации
-
-  формирует:
-    - throttle / roll / pitch / yaw
-                          ↓
-Mixer
-  принимает:
-    - throttle / roll / pitch / yaw
-
-  формирует:
-    - targetMotor[]
-                          ↓
-MotorCore
-  формирует:
-    - motorCommand[]
-*/
 
 // ================= MOTOR ARRAY =================
 
