@@ -2,16 +2,20 @@
 
 Assembly_Readme.md
 
-01_BMP280_Test.md
-02_ELRS_Test.md
-03_MPU6500_Test.md
+01_MPU6500_Test
 
-04_Power_System_Check.md
+02_BMP280_Test
 
-05_ESC_and_Motor_Test.md
+03_WiFi_IMU_Test
 
-06_Mixer_and_ELRS_Test.md
+04_ELRS_Test
 
-07_IMU_Reaction_Test.md
+05_Power_System_Check
 
-08_First_Flight_Preparation.md
+06_ESC_and_Motor_Test
+
+07_Mixer_and_ELRS_Test
+
+08_IMU_Reaction_Test
+
+09_First_Flight_Preparation
