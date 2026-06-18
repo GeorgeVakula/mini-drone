@@ -1,5 +1,20 @@
 # BMP280 Added to IMU Test
 
+## Quick Navigation
+
+This test extends the MPU6500 test environment.
+
+All MPU6500 functionality from the previous section is included here together with BMP280 integration.
+
+New to BMP280 integration?
+→ Continue reading this section.
+
+Already familiar with MPU6500 and BMP280 operation?
+→ Review the test files and expected output, then proceed to 03_WiFi_IMU_Test.
+
+Experienced developer?
+→ Proceed to the next relevant section.
+
 ## Purpose
 
 This test extends the previous MPU6500 validation by adding a BMP280 barometric sensor.
