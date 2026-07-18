@@ -52,9 +52,9 @@ uint32_t lastLoopMicros = 0;
 #define IMU_ZERO_SAMPLES 200
 
 // outter Angle-PID coefs
-#define STAB_ROLL_P  2.0f   // horizon P stabilization
-#define STAB_PITCH_P 2.0f
-#define STAB_YAW_P   0.0f
+#define STAB_ROLL_P  1.0f   // horizon P stabilization
+#define STAB_PITCH_P 1.0f
+#define STAB_YAW_P   1.0f
 
 #define STAB_ROLL_D  0.0f   // horizon D stabilization
 #define STAB_PITCH_D 0.0f
@@ -67,7 +67,7 @@ uint32_t lastLoopMicros = 0;
 // Inner Rate-PID coefs
 #define RATE_ROLL_P  1.0f
 #define RATE_PITCH_P 1.0f
-#define RATE_YAW_P   0.0f
+#define RATE_YAW_P   1.0f
 #define RATE_ROLL_I  0.0f
 #define RATE_PITCH_I 0.0f
 #define RATE_YAW_I   0.0f
@@ -84,7 +84,7 @@ uint32_t lastLoopMicros = 0;
 #define PID_TUNE_ANGLE_LOOP 1
 #define PID_TUNE_RATE_LOOP  2
 
-#define ACTIVE_PID_TUNE_TARGET PID_TUNE_ANGLE_LOOP
+#define ACTIVE_PID_TUNE_TARGET PID_TUNE_RATE_LOOP
 
 #define STAB_OUTPUT_LIMIT 300
 #define SELF_ARM_THROTTLE 160 // минимальные обороты автоматической активации: разнести по значению с радиоармингом
@@ -231,10 +231,12 @@ float imuGyroStdZ = 0.0f;
 #define CRSF_MAX 1811
 
 #define THROTTLE_MIN 0
-#define THROTTLE_MAX 1800 // safe test limitation
+#define THROTTLE_MAX 1800 // safe test limitation max 2047
 
-#define AXIS_LIMIT 600 // max stick value limitation // safe test limitation
-#define AXIS_DEADZONE 20 // min stick value limitation // safe test limitation
+#define AXIS_LIMIT 600          // max stick value limitation // safe test limitation
+#define AXIS_DEADZONE 20        // min stick value limitation // safe test limitation
+#define HORIZON_MAX_ANGLE 60.0f // Max target angle° for Horizon mode
+#define YAW_STICK_RATE_DPS 180.0f
 
 // Channels definition
 #define SLIDER_TUNE_P_CHANNEL 10  // 11th channel S1 slider - tuning of the Koefs
@@ -334,6 +336,7 @@ int32_t normalizeThrottle(uint16_t ch) {
     return map(ch, CRSF_MIN, CRSF_MAX, THROTTLE_MIN, THROTTLE_MAX); // и сразу проводить нормализацию по дросселю
 }
 
+// нормализация положения стиков в формат моторных единиц управления
 int32_t normalizeAxis(uint16_t ch) {
     int32_t v = (int32_t)ch - CRSF_MID;
 
@@ -346,6 +349,38 @@ int32_t normalizeAxis(uint16_t ch) {
     } else {
         return map(v, -AXIS_DEADZONE, CRSF_MIN - CRSF_MID, 0, -AXIS_LIMIT);
     }
+}
+
+// Нормализация положения стиков в целевой угол наклона корпуса к горизонту.
+// Стик задаёт направление относительно корпуса аппарата:
+//   положительная команда Roll  — вправо;
+//   положительная команда Pitch — вперёд.
+// Углы в текущей системе IMU имеют противоположное направление знака из-за +Z вниз.
+float normalizeAngle(uint16_t ch)
+{
+    int32_t v = (int32_t)ch - CRSF_MID;
+
+    if (abs(v) < AXIS_DEADZONE)
+        return 0.0f;
+
+    if (v > 0)
+    {
+        return map(
+            v,
+            AXIS_DEADZONE,
+            CRSF_MAX - CRSF_MID,
+            0,
+            -(int32_t)(HORIZON_MAX_ANGLE * 100)
+        ) / 100.0f;
+    }
+
+    return map(
+        v,
+        -AXIS_DEADZONE,
+        CRSF_MIN - CRSF_MID,
+        0,
+        (int32_t)(HORIZON_MAX_ANGLE * 100)
+    ) / 100.0f;
 }
 
 // функция корректировки коефициента слайдером
@@ -645,7 +680,18 @@ void applyHorizonZero(
     truePitch = state.pitch - imuPitchZero;
 }
 
-// расчет текущей ошибки горизонтальной плоскости
+// ==================================================
+// ВНЕШНИЙ ANGLE-КОНТУР
+// Назначение:
+// Формирует ошибку пространственного положения аппарата.
+// Вход:
+//   targetRoll, targetPitch, targetYaw     [°]
+//   trueRoll, truePitch, currentYaw        [°]
+// Выход:
+//   rollError, pitchError, yawError        [°]
+// Эти ошибки являются входными величинами
+// внешнего углового PID-регулятора.
+// ==================================================
 void calculateHorizonError(
     const SensorState &state,
     float &rollError,
@@ -669,6 +715,16 @@ void calculateHorizonError(
 
 // packet for PID-koefs tuning
 // used for data output, not part of PID-calculation
+// ==================================================
+// Телеметрия каскадного PID.
+// Поля структуры расположены в том же порядке,
+// в котором величины проходят оба контура:
+// rollError
+// targetRollRate
+// rollRateError
+// rollCorrection
+// Это позволяет анализировать работу каждого физического этапа независимо.
+// ==================================================
 struct PIDDebugData
 {
     // ---------- Ошибки внешнего контура Angle error ----------
@@ -698,6 +754,15 @@ struct PIDDebugData
 
 PIDDebugData pidDebug;
 
+// ==================================================
+// КАСКАДНАЯ СТАБИЛИЗАЦИЯ
+// Последовательность физических величин:
+// rollError        [°]
+// targetRollRate   [°/с]
+// rollRateError    [°/с]
+// rollCorrection   [единицы QuadMixer]
+// Аналогично для Pitch.
+// ==================================================
 StabilizerOutput calculateStabilization(const SensorState &state) {
     StabilizerOutput out;
 
@@ -712,11 +777,19 @@ StabilizerOutput calculateStabilization(const SensorState &state) {
         yawError
     );
 
+    // telemetry data for transfer
     pidDebug.rollError  = rollError;
     pidDebug.pitchError = pitchError;
     pidDebug.yawError   = yawError;
 
-    // Внешний контур: ошибка угла -> целевая угловая скорость
+    // ==================================================
+    // ВНЕШНИЙ ANGLE PID
+    // Вход:   rollError, pitchError                 [°]
+    // Выход:  targetRollRate, targetPitchRate       [°/с]
+    // Коэффициент Kp имеет размерность [1/с] и определяет коэффициент передачи:
+    // targetRate = Kp × angleError
+    // При изменении Kp физическая размерность не изменяется.
+    // ==================================================
     float targetRollRate = updatePID(
         rollError,
         imuDt,
@@ -731,16 +804,49 @@ StabilizerOutput calculateStabilization(const SensorState &state) {
         pitchPidConfig
     );
 
+    // ошибка курса [°] -> требуемая угловая скорость [°/с]
+    float targetYawRate = updatePID(
+        yawError,
+        imuDt,
+        yawPidState,
+        yawPidConfig
+    );
+
+    // telemetry data for transfer
     pidDebug.targetRollRate  = targetRollRate;
     pidDebug.targetPitchRate = targetPitchRate;
+    pidDebug.targetYawRate = targetYawRate;
 
-    // Внутренний контур: ошибка угловой скорости -> команда моторам
+    // ==================================================
+    // ПЕРЕДАЧА МЕЖДУ КОНТУРАМИ
+    // targetRollRate, targetPitchRate         [°/с]
+    // gyroX, gyroY                            [°/с]
+    // Вычисляется ошибка скоростного контура:
+    // rollRateError
+    // pitchRateError                          [°/с]
+    // Здесь встречаются два физических процесса:
+    // внешний контур задаёт требуемую скорость,
+    // гироскоп измеряет фактическую скорость.
+    // ==================================================
     float rollRateError  = targetRollRate - state.gyroX;
     float pitchRateError = targetPitchRate - state.gyroY;
+    float yawRateError = targetYawRate - state.gyroZ;
 
+    // telemetry data for transfer
     pidDebug.rollRateError  = rollRateError;
     pidDebug.pitchRateError = pitchRateError;
+    pidDebug.yawRateError = yawRateError;
 
+    // ==================================================
+    // ВНУТРЕННИЙ RATE PID
+    // Вход:  rollRateError, pitchRateError         [°/с]
+    // Выход: rollCorrection, pitchCorrection
+    // Размерность выхода: единицы коррекции QuadMixer.
+    // Коэффициенты Rate PID определяют,
+    // насколько интенсивно необходимо изменить
+    // тягу моторов для достижения требуемой
+    // угловой скорости.
+    // ==================================================
     float rollCorrection = updatePID(
         rollRateError,
         imuDt,
@@ -755,11 +861,27 @@ StabilizerOutput calculateStabilization(const SensorState &state) {
         pitchRatePidConfig
     );
 
+    float yawCorrection = updatePID(
+        yawRateError,
+        imuDt,
+        yawRatePidState,
+        yawRatePidConfig
+    );
+
+    // telemetry data for transfer
     pidDebug.rollCorrection  = rollCorrection;
     pidDebug.pitchCorrection = pitchCorrection;
+    pidDebug.yawCorrection = yawCorrection;
 
     int32_t stabOutputLimit = STAB_OUTPUT_LIMIT;
 
+    // ==================================================
+    // ПЕРЕДАЧА В МИКШЕР
+    // rollCorrection; pitchCorrection; yawCorrection
+    // После данного участка величины больше
+    // не являются физическими параметрами положения или скорости.
+    // Это исполнительные команды, поступающие в QuadMixer.
+    // ==================================================
     out.rollCmd = constrain(
         (int32_t)(-rollCorrection),
         -stabOutputLimit,
@@ -773,14 +895,10 @@ StabilizerOutput calculateStabilization(const SensorState &state) {
     );
 
     out.yawCmd = constrain(
-        (int32_t)(yawError * STAB_YAW_P),
+        (int32_t)yawCorrection,
         -stabOutputLimit,
         stabOutputLimit
     );
-
-    pidDebug.targetYawRate = 0.0f;
-    pidDebug.yawRateError  = 0.0f;
-    pidDebug.yawCorrection = (float)out.yawCmd;
 
     return out;
 }
@@ -1328,6 +1446,10 @@ void setup() {
     updateSensorState();
     // targetYaw = sensorState.yaw; (дубликат ниже)
 
+    // начальная коректировка нуля с учетом оффсет
+    //imuRollZero = sensorState.roll;
+    //imuPitchZero = sensorState.pitch;
+
     targetRoll = 0.0f;
     targetPitch = 0.0f;
     targetYaw = sensorState.yaw;
@@ -1398,9 +1520,13 @@ void loop() {
             // Update ajustable PID-koefs from sloders
             updatePidTuningFromSliders();
 
+            // Определение режима управления.
+            // false - прямое ручное управление (Manual).
+            // true  - Horizon: стик задаёт требуемый угол наклона, который далее отрабатывается каскадным PID.
             bool horizonMode = rcChannels[HORIZON_CHANNEL] > HORIZON_ON_THRESHOLD;
             static bool prevHorizonMode = false;
 
+            // При смене режима необходимо очистить накопленное состояние обоих PID-контуров
             if (horizonMode != prevHorizonMode) {
                 resetPID(rollPidState);
                 resetPID(pitchPidState);
@@ -1412,26 +1538,46 @@ void loop() {
                 prevHorizonMode = horizonMode;
             }
 
+            // Базовое ручное управление. В обычном режиме значения 
+            // стиков напрямую становятся командами микшера.
             rollCmd     = normalizeAxis(rcChannels[0]);
             pitchCmd    = normalizeAxis(rcChannels[1]);
             yawCmd      = normalizeAxis(rcChannels[3]);
 
             if (horizonMode) {
+
+                // В режиме Horizon стики больше не управляют моторами напрямую.
+                // Они задают требуемый угол наклона аппарата,
+                // который становится заданием для внешнего Angle PID-регулятора.
+                targetRoll  = normalizeAngle(rcChannels[0]);
+                targetPitch = normalizeAngle(rcChannels[1]);
+
+                // Расчёт каскадной стабилизации: targetAngle; Angle PID; targetRate; Rate PID; rollCorrection / pitchCorrection
                 updateSensorState();
+
+                // Стик Yaw задаёт скорость изменения целевого курса.
+                // При отпущенном стике yawCmd == 0, поэтому targetYaw
+                // остаётся равным последнему заданному направлению.
+                targetYaw +=
+                    ((float)yawCmd / (float)AXIS_LIMIT) *
+                    YAW_STICK_RATE_DPS *
+                    imuDt;
+
+                if (targetYaw >= 360.0f) {
+                    targetYaw -= 360.0f;
+                }
+
+                if (targetYaw < 0.0f) {
+                    targetYaw += 360.0f;
+                }
+
                 stabOutput = calculateStabilization(sensorState);
 
-                // Roll: если стик отпущен — держим горизонт.
-                // Если пилот дал команду — не боремся со стиком.
-                //if (rollCmd == 0) {
+                // Выход каскадного стабилизатора заменяет ручные команды Roll/Pitch.
+                // После этого в QuadMixer поступают уже готовые исполнительные коррекции.
                     rollCmd = stabOutput.rollCmd;
-                //}
-
-                // Pitch: аналогично roll.
-                //if (pitchCmd == 0) {
                     pitchCmd = stabOutput.pitchCmd;
-                //}
-
-                // Yaw пока остается ручным.
+                    yawCmd = stabOutput.yawCmd;
             }
 
             // вызов микшера расчет целевых значений для моторного ядра
