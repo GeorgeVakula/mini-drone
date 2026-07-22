@@ -2,6 +2,24 @@
 #include "driver/rmt.h" // Legacy RMT for motor control
 #include <Wire.h>       // I2C protocol
 
+/*
+=====================================================
+ ВАЖНО:
+ - Логика работы не переписывается без создания дубликата текущей версии.
+ - Имена переменных и функций должны сохраняться без искажений.
+ - Комментарии должны быть сохранены и актуализированы.
+ - Поддерживается структура разделителей и пояснений для будущего переноса в .h/.cpp.
+
+ Предлагаемое будущее разбиение (корректируется по ходу работы):
+ - RadioInput      : CRSF / ELRS приём и нормализация каналов
+ - FlightState     : ARM / DISARMED / будущие режимы поведения
+ - MotorMixer      : QuadMixer и структура MixerResult
+ - DshotRmt        : низкоуровневая отправка DShot через RMT
+ - MotorCore       : плавный переход текущих команд к целевым
+ - DroneCore.ino   : setup(), loop(), общая связка модулей
+=====================================================
+*/
+
 // =====================================================
 // 1. COMMON PROJECT CONFIG
 // =====================================================
@@ -21,11 +39,12 @@ uint32_t lastLoopMicros = 0;
 #define MPU_ADDR 0x68
 
 #define IMU_CALIBRATION_SAMPLES 500
+#define IMU_ZERO_SAMPLES 200
 
 // outter Angle-PID coefs
-#define STAB_ROLL_P  2.0f   // horizon P stabilization
-#define STAB_PITCH_P 2.0f
-#define STAB_YAW_P   0.0f
+#define STAB_ROLL_P  1.0f   // horizon P stabilization
+#define STAB_PITCH_P 1.0f
+#define STAB_YAW_P   1.0f
 
 #define STAB_ROLL_D  0.0f   // horizon D stabilization
 #define STAB_PITCH_D 0.0f
@@ -38,7 +57,7 @@ uint32_t lastLoopMicros = 0;
 // Inner Rate-PID coefs
 #define RATE_ROLL_P  1.0f
 #define RATE_PITCH_P 1.0f
-#define RATE_YAW_P   0.0f
+#define RATE_YAW_P   1.0f
 #define RATE_ROLL_I  0.0f
 #define RATE_PITCH_I 0.0f
 #define RATE_YAW_I   0.0f
@@ -49,6 +68,13 @@ uint32_t lastLoopMicros = 0;
 // slider-ajustable coef limits. for tuning
 #define TUNE_P_MIN  0.5f
 #define TUNE_P_MAX  10.0f
+#define TUNE_D_MIN  0.0f
+#define TUNE_D_MAX  0.8f
+
+#define PID_TUNE_ANGLE_LOOP 1
+#define PID_TUNE_RATE_LOOP  2
+
+#define ACTIVE_PID_TUNE_TARGET PID_TUNE_RATE_LOOP
 
 #define STAB_OUTPUT_LIMIT 300
 #define SELF_ARM_THROTTLE 160 // минимальные обороты автоматической активации: разнести по значению с радиоармингом
@@ -62,9 +88,9 @@ uint32_t lastLoopMicros = 0;
 #define CRSF_RX_PIN 44
 #define CRSF_TX_PIN 43
 
-// GPIO моторов
-//порядок изменен согласно реальному положению моторов на раме
-// работа моторов отлажена
+// motors GPIO
+// num. order ajusted to the true  positioning on the frame
+// MOTOR ORDER IS VERIFIED !!!!!
 const gpio_num_t motor_pins[MOTOR_COUNT] = {
     GPIO_NUM_7, // logical M1 -> physical M1
     GPIO_NUM_6, // logical M2 -> physical M2
@@ -84,8 +110,9 @@ enum ArmState {
     SELFARMED,   // auto arming with no radio
     DISARMED,   // radio active, full motor stop
     ARMED       // radio active, motors minimal rotation 
-    //STABLEARMED   // арминг с вспомогательными функциями стабилизации аппарата
 };
+
+ArmState armState = INITED; // primal state init
 
 struct ImuRaw { // сырые данные MPU6500
     int16_t ax, ay, az;
@@ -106,7 +133,9 @@ struct SensorState { // структура состояния датчика
     float gyroZ;
 };
 
-struct StabilizerOutput { // структура выхода стабилизатора
+// структура выхода стабилизатора 
+// управляющие воздействия со стороны стабилизатора
+struct StabilizerOutput {
     int32_t rollCmd;
     int32_t pitchCmd;
     int32_t yawCmd;
@@ -161,6 +190,11 @@ float targetYaw = 0.0f;
 // в дальнейшем, должно быть задано константой
 float imuRollZero = 0.0f;
 float imuPitchZero = 0.0f;
+float imuRollZeroStd = 0.0f;
+float imuPitchZeroStd = 0.0f;
+float imuGyroStdX = 0.0f;
+float imuGyroStdY = 0.0f;
+float imuGyroStdZ = 0.0f;
 
 // =====================================================
 // 3. RADIO INPUT / CRSF / ELRS
@@ -186,13 +220,16 @@ float imuPitchZero = 0.0f;
 #define CRSF_MAX 1811
 
 #define THROTTLE_MIN 0
-#define THROTTLE_MAX 1800 // safe test limitation
+#define THROTTLE_MAX 1800 // safe test limitation max 2047
 
-#define AXIS_LIMIT 600 // max stick value limitation // safe test limitation
-#define AXIS_DEADZONE 20 // min stick value limitation // safe test limitation
+#define AXIS_LIMIT 600          // max stick value limitation // safe test limitation
+#define AXIS_DEADZONE 20        // min stick value limitation // safe test limitation
+#define HORIZON_MAX_ANGLE 60.0f // Max target angle° for Horizon mode
+#define YAW_STICK_RATE_DPS 180.0f
 
 // Channels definition
-#define SLIDER_TUNE_CHANNEL 10  // 11th channel S1 slider - tuning of the Koefs
+#define SLIDER_TUNE_P_CHANNEL 10  // 11th channel S1 slider - tuning of the Koefs
+#define SLIDER_TUNE_D_CHANNEL     11 // 12th channel S2 slider - tuning of the Koefs
 // add arming ch here later and maybe others
 
 HardwareSerial CRSFSerial(1);
@@ -288,6 +325,7 @@ int32_t normalizeThrottle(uint16_t ch) {
     return map(ch, CRSF_MIN, CRSF_MAX, THROTTLE_MIN, THROTTLE_MAX); // и сразу проводить нормализацию по дросселю
 }
 
+// нормализация положения стиков в формат моторных единиц управления
 int32_t normalizeAxis(uint16_t ch) {
     int32_t v = (int32_t)ch - CRSF_MID;
 
@@ -302,13 +340,43 @@ int32_t normalizeAxis(uint16_t ch) {
     }
 }
 
+// Нормализация положения стиков в целевой угол наклона корпуса к горизонту.
+// Стик задаёт направление относительно корпуса аппарата:
+//   положительная команда Roll  — вправо;
+//   положительная команда Pitch — вперёд.
+// Углы в текущей системе IMU имеют противоположное направление знака из-за +Z вниз.
+float normalizeAngle(uint16_t ch)
+{
+    int32_t v = (int32_t)ch - CRSF_MID;
+
+    if (abs(v) < AXIS_DEADZONE)
+        return 0.0f;
+
+    if (v > 0)
+    {
+        return map(
+            v,
+            AXIS_DEADZONE,
+            CRSF_MAX - CRSF_MID,
+            0,
+            -(int32_t)(HORIZON_MAX_ANGLE * 100)
+        ) / 100.0f;
+    }
+
+    return map(
+        v,
+        -AXIS_DEADZONE,
+        CRSF_MIN - CRSF_MID,
+        0,
+        (int32_t)(HORIZON_MAX_ANGLE * 100)
+    ) / 100.0f;
+}
+
 // функция корректировки коефициента слайдером
-void updateFromSlider(
+float readSliderValue(
     uint8_t channel,
     float minValue,
-    float maxValue,
-    float &coefA,
-    float &coefB
+    float maxValue
 ) {
     float normalizedValue =
         (float)(rcChannels[channel] - CRSF_MIN) /
@@ -320,17 +388,46 @@ void updateFromSlider(
         1.0f
     );
 
-    float tunedValue =
+    return
         minValue +
         normalizedValue *
         (maxValue - minValue);
+}
 
-    coefA = tunedValue;
-    coefB = tunedValue;
+void updatePidTuningFromSliders() {
+    float tunedP = readSliderValue(
+        SLIDER_TUNE_P_CHANNEL,
+        TUNE_P_MIN,
+        TUNE_P_MAX
+    );
+
+    float tunedD = readSliderValue(
+        SLIDER_TUNE_D_CHANNEL,
+        TUNE_D_MIN,
+        TUNE_D_MAX
+    );
+
+#if ACTIVE_PID_TUNE_TARGET == PID_TUNE_ANGLE_LOOP
+
+    rollPidConfig.kp = tunedP;
+    pitchPidConfig.kp = tunedP;
+
+    rollPidConfig.kd = tunedD;
+    pitchPidConfig.kd = tunedD;
+
+#elif ACTIVE_PID_TUNE_TARGET == PID_TUNE_RATE_LOOP
+
+    rollRatePidConfig.kp = tunedP;
+    pitchRatePidConfig.kp = tunedP;
+
+    rollRatePidConfig.kd = tunedD;
+    pitchRatePidConfig.kd = tunedD;
+
+#endif
 }
 
 // =====================================================
-// 4A. SENSORS / IMU
+// 4. SENSORS / IMU
 //
 // Будущий модуль Sensors.h / Sensors.cpp.
 // Читает MPU6500 и формирует SensorState.
@@ -384,6 +481,9 @@ void imuCalibrate() {
     float sumGx = 0;
     float sumGy = 0;
     float sumGz = 0;
+    double sumSqGx = 0;
+    double sumSqGy = 0;
+    double sumSqGz = 0;
 
     for (int i = 0; i < IMU_CALIBRATION_SAMPLES; i++) {
         ImuRaw raw = mpuReadRaw();
@@ -391,13 +491,28 @@ void imuCalibrate() {
         sumGx += raw.gx;
         sumGy += raw.gy;
         sumGz += raw.gz;
+        sumSqGx += (double)raw.gx * (double)raw.gx;
+        sumSqGy += (double)raw.gy * (double)raw.gy;
+        sumSqGz += (double)raw.gz * (double)raw.gz;
 
-        delay(2);
+        delay(2); // used only during SETUP run. doesn't affect main loop
     }
 
     imuOffset.gx = sumGx / IMU_CALIBRATION_SAMPLES;
     imuOffset.gy = sumGy / IMU_CALIBRATION_SAMPLES;
     imuOffset.gz = sumGz / IMU_CALIBRATION_SAMPLES;
+
+    double varianceGx = (sumSqGx / IMU_CALIBRATION_SAMPLES) - ((double)imuOffset.gx * (double)imuOffset.gx);
+    double varianceGy = (sumSqGy / IMU_CALIBRATION_SAMPLES) - ((double)imuOffset.gy * (double)imuOffset.gy);
+    double varianceGz = (sumSqGz / IMU_CALIBRATION_SAMPLES) - ((double)imuOffset.gz * (double)imuOffset.gz);
+
+    if (varianceGx < 0.0) varianceGx = 0.0;
+    if (varianceGy < 0.0) varianceGy = 0.0;
+    if (varianceGz < 0.0) varianceGz = 0.0;
+
+    imuGyroStdX = sqrt(varianceGx) / 131.0f;
+    imuGyroStdY = sqrt(varianceGy) / 131.0f;
+    imuGyroStdZ = sqrt(varianceGz) / 131.0f;
 }
 
 // компенсация ошибки угла оси при переходе 0-360
@@ -432,6 +547,43 @@ void calculateAccelAngles(const ImuRaw &raw) {
     sensorState.pitch = atan2(-ax, az) * 57.2958f;
 }
 
+void calibrateMountingZero() {
+    double sumRoll = 0.0;
+    double sumPitch = 0.0;
+    double sumSqRoll = 0.0;
+    double sumSqPitch = 0.0;
+
+    for (int i = 0; i < IMU_ZERO_SAMPLES; i++) {
+        ImuRaw raw = mpuReadRaw();
+
+        float ax = (float)raw.ax / 16384.0f;
+        float ay = (float)raw.ay / 16384.0f;
+        float az = (float)raw.az / 16384.0f;
+
+        float roll = atan2(-ay, az) * 57.2958f;
+        float pitch = atan2(-ax, az) * 57.2958f;
+
+        sumRoll += roll;
+        sumPitch += pitch;
+        sumSqRoll += (double)roll * (double)roll;
+        sumSqPitch += (double)pitch * (double)pitch;
+
+        delay(2);
+    }
+
+    imuRollZero = sumRoll / IMU_ZERO_SAMPLES;
+    imuPitchZero = sumPitch / IMU_ZERO_SAMPLES;
+
+    double varianceRoll = (sumSqRoll / IMU_ZERO_SAMPLES) - ((double)imuRollZero * (double)imuRollZero);
+    double variancePitch = (sumSqPitch / IMU_ZERO_SAMPLES) - ((double)imuPitchZero * (double)imuPitchZero);
+
+    if (varianceRoll < 0.0) varianceRoll = 0.0;
+    if (variancePitch < 0.0) variancePitch = 0.0;
+
+    imuRollZeroStd = sqrt(varianceRoll);
+    imuPitchZeroStd = sqrt(variancePitch);
+}
+
 void updateYawByGyro(float dt) {
     sensorState.yaw += sensorState.gyroZ * dt;
 
@@ -461,7 +613,7 @@ void updateSensorState() {
 }
 
 //======================================================
-// 4AA. PID
+// 5. PID
 // проинадлежность к модулю определится позже
 // возможно, войдет в стабилизатор
 //======================================================
@@ -500,7 +652,7 @@ float updatePID(
 }
 
 // =====================================================
-// 4B. STABILIZATION
+// 6. STABILIZATION
 //
 // Будущий модуль Stabilization.h / Stabilization.cpp.
 // Получает SensorState.
@@ -517,7 +669,18 @@ void applyHorizonZero(
     truePitch = state.pitch - imuPitchZero;
 }
 
-// расчет текущей ошибки горизонтальной плоскости
+// ==================================================
+// ВНЕШНИЙ ANGLE-КОНТУР
+// Назначение:
+// Формирует ошибку пространственного положения аппарата.
+// Вход:
+//   targetRoll, targetPitch, targetYaw     [°]
+//   trueRoll, truePitch, currentYaw        [°]
+// Выход:
+//   rollError, pitchError, yawError        [°]
+// Эти ошибки являются входными величинами
+// внешнего углового PID-регулятора.
+// ==================================================
 void calculateHorizonError(
     const SensorState &state,
     float &rollError,
@@ -539,6 +702,15 @@ void calculateHorizonError(
     yawError   = angleErrorDeg(targetYaw, state.yaw);
 }
 
+// ==================================================
+// КАСКАДНАЯ СТАБИЛИЗАЦИЯ
+// Последовательность физических величин:
+// rollError        [°]
+// targetRollRate   [°/с]
+// rollRateError    [°/с]
+// rollCorrection   [единицы QuadMixer]
+// Аналогично для Pitch.
+// ==================================================
 StabilizerOutput calculateStabilization(const SensorState &state) {
     StabilizerOutput out;
 
@@ -553,7 +725,14 @@ StabilizerOutput calculateStabilization(const SensorState &state) {
         yawError
     );
 
-    // Внешний контур: ошибка угла -> целевая угловая скорость
+    // ==================================================
+    // ВНЕШНИЙ ANGLE PID
+    // Вход:   rollError, pitchError                 [°]
+    // Выход:  targetRollRate, targetPitchRate       [°/с]
+    // Коэффициент Kp имеет размерность [1/с] и определяет коэффициент передачи:
+    // targetRate = Kp × angleError
+    // При изменении Kp физическая размерность не изменяется.
+    // ==================================================
     float targetRollRate = updatePID(
         rollError,
         imuDt,
@@ -568,10 +747,39 @@ StabilizerOutput calculateStabilization(const SensorState &state) {
         pitchPidConfig
     );
 
-    // Внутренний контур: ошибка угловой скорости -> команда моторам
-    float rollRateError = targetRollRate - state.gyroX;
-    float pitchRateError = targetPitchRate - state.gyroY;
+    // ошибка курса [°] -> требуемая угловая скорость [°/с]
+    float targetYawRate = updatePID(
+        yawError,
+        imuDt,
+        yawPidState,
+        yawPidConfig
+    );
 
+    // ==================================================
+    // ПЕРЕДАЧА МЕЖДУ КОНТУРАМИ
+    // targetRollRate, targetPitchRate         [°/с]
+    // gyroX, gyroY                            [°/с]
+    // Вычисляется ошибка скоростного контура:
+    // rollRateError
+    // pitchRateError                          [°/с]
+    // Здесь встречаются два физических процесса:
+    // внешний контур задаёт требуемую скорость,
+    // гироскоп измеряет фактическую скорость.
+    // ==================================================
+    float rollRateError  = targetRollRate - state.gyroX;
+    float pitchRateError = targetPitchRate - state.gyroY;
+    float yawRateError = targetYawRate - state.gyroZ;
+
+    // ==================================================
+    // ВНУТРЕННИЙ RATE PID
+    // Вход:  rollRateError, pitchRateError         [°/с]
+    // Выход: rollCorrection, pitchCorrection
+    // Размерность выхода: единицы коррекции QuadMixer.
+    // Коэффициенты Rate PID определяют,
+    // насколько интенсивно необходимо изменить
+    // тягу моторов для достижения требуемой
+    // угловой скорости.
+    // ==================================================
     float rollCorrection = updatePID(
         rollRateError,
         imuDt,
@@ -586,8 +794,22 @@ StabilizerOutput calculateStabilization(const SensorState &state) {
         pitchRatePidConfig
     );
 
+    float yawCorrection = updatePID(
+        yawRateError,
+        imuDt,
+        yawRatePidState,
+        yawRatePidConfig
+    );
+
     int32_t stabOutputLimit = STAB_OUTPUT_LIMIT;
 
+    // ==================================================
+    // ПЕРЕДАЧА В МИКШЕР
+    // rollCorrection; pitchCorrection; yawCorrection
+    // После данного участка величины больше
+    // не являются физическими параметрами положения или скорости.
+    // Это исполнительные команды, поступающие в QuadMixer.
+    // ==================================================
     out.rollCmd = constrain(
         (int32_t)(-rollCorrection),
         -stabOutputLimit,
@@ -601,7 +823,7 @@ StabilizerOutput calculateStabilization(const SensorState &state) {
     );
 
     out.yawCmd = constrain(
-        (int32_t)(yawError * STAB_YAW_P),
+        (int32_t)yawCorrection,
         -stabOutputLimit,
         stabOutputLimit
     );
@@ -610,7 +832,7 @@ StabilizerOutput calculateStabilization(const SensorState &state) {
 }
 
 // =====================================================
-// 4. FLIGHT STATE / ARMING
+// 7. FLIGHT STATE / ARMING
 //
 // ARM использует значение канала из rcChannels[], но сам по себе
 // не является частью CRSF-протокола. Это уже решение уровня поведения:
@@ -659,7 +881,7 @@ ArmState Arming(
 }
 
 // =====================================================
-// 5. MOTOR MIXER
+// 8. MOTOR MIXER
 //
 // Микшер не должен знать про DShot, RMT и физическую отправку сигнала.
 // Его задача: throttle + roll + pitch + yaw -> целевые значения моторов.
@@ -694,8 +916,8 @@ void QuadMixer(
     int32_t roll,
     int32_t pitch,
     int32_t yaw,
-    int32_t minThrottle,    // может быть вынесено позже в роутер-нормализатор команд (управляющих значений) но не факт!
-    int32_t maxThrottle    // может быть вынесено позже в роутер-нормализатор команд (управляющих значений) но не факт
+    int32_t minThrottle,    // может быть вынесено позже в роутер-нормализатор команд (управляющих значений)
+    int32_t maxThrottle    // может быть вынесено позже в роутер-нормализатор команд (управляющих значений)
 ) {
     
     mixer.targetMotor[0] = throttle + pitch - roll - yaw; // M1 right rear
@@ -703,7 +925,7 @@ void QuadMixer(
     mixer.targetMotor[2] = throttle + pitch + roll + yaw; // M3 left rear
     mixer.targetMotor[3] = throttle - pitch + roll - yaw; // M4 left front
 
-    for (int i = 0; i < MOTOR_COUNT; i++) { // под сомнением, проверить можно ли перенести в нормализатор
+    for (int i = 0; i < MOTOR_COUNT; i++) {
         mixer.targetMotor[i] = constrain(
             mixer.targetMotor[i],
             minThrottle,
@@ -718,7 +940,7 @@ void QuadMixer(
 int32_t motorCommand[MOTOR_COUNT] = {0, 0, 0, 0};
 
 // =====================================================
-// 7. DSHOT / RMT LOW LEVEL
+// 9. DSHOT / RMT LOW LEVEL
 //
 // Этот блок физически отправляет уже готовые motorCommand[] в ESC.
 // Он не должен знать про радио, ARM, микшер или режимы полёта.
@@ -789,7 +1011,7 @@ void writeMotors() {
 }
 
 // =====================================================
-// 8. MOTOR CORE
+// 10. MOTOR CORE
 //
 // Ядро не знает, откуда пришла цель: из теста, радио, стабилизатора или микшера.
 // =====================================================
@@ -825,7 +1047,7 @@ void forceMotorStop() {
 }
 
 // =====================================================
-// 9. ARDUINO ENTRY POINTS
+// 11. ARDUINO ENTRY POINTS
 //
 // Здесь должна остаться только связка модулей:
 // readCRSF -> Arming -> QuadMixer -> MotorCore -> writeMotors.
@@ -838,12 +1060,13 @@ void setup() {
 
     mpuBegin(); // инициализация МПУ
     imuCalibrate();
+    calibrateMountingZero();
     updateSensorState();
     // targetYaw = sensorState.yaw; (дубликат ниже)
 
     // начальная коректировка нуля с учетом оффсет
-    imuRollZero = sensorState.roll;
-    imuPitchZero = sensorState.pitch;
+    //imuRollZero = sensorState.roll;
+    //imuPitchZero = sensorState.pitch;
 
     targetRoll = 0.0f;
     targetPitch = 0.0f;
@@ -851,12 +1074,13 @@ void setup() {
 
     forceMotorStop();   // Начальное состояние: все моторы в ноль.
     CRSFSerial.begin(CRSF_BAUD, SERIAL_8N1, CRSF_RX_PIN, CRSF_TX_PIN);    // CRSF baud rate
+
     
     initedTimer = millis();
 }
 
 void loop() {
-    
+
     readCRSF();             // запрос пакета CRSF
     
     // тайминг минимальной задержки
@@ -870,7 +1094,7 @@ void loop() {
 
     radioValid = (now - lastCrsfPacketTime) < FAILSAFE_TIMEOUT_MS; //обновление времени с момента получения последнего пакета
     
-    ArmState armState = Arming(
+    armState = Arming(
         radioValid,
         now,
         initedTimer,
@@ -909,19 +1133,16 @@ void loop() {
             targetThrottle = throttleCmd;
             //targetThrottle = normalizeThrottle(rcChannels[SLIDER_TUNE_CHANNEL]); // испытания слайдера
 
-            updateFromSlider(
-                SLIDER_TUNE_CHANNEL,
-                TUNE_P_MIN ,
-                TUNE_P_MAX ,
-                rollPidConfig.kp, // пара углового ПИД
-                pitchPidConfig.kp
-                //rollRatePidConfig.kp, // пара скоростного пид
-                //pitchRatePidConfig.kp
-            );
+            // Update ajustable PID-koefs from sloders
+            updatePidTuningFromSliders();
 
+            // Определение режима управления.
+            // false - прямое ручное управление (Manual).
+            // true  - Horizon: стик задаёт требуемый угол наклона, который далее отрабатывается каскадным PID.
             bool horizonMode = rcChannels[HORIZON_CHANNEL] > HORIZON_ON_THRESHOLD;
             static bool prevHorizonMode = false;
 
+            // При смене режима необходимо очистить накопленное состояние обоих PID-контуров
             if (horizonMode != prevHorizonMode) {
                 resetPID(rollPidState);
                 resetPID(pitchPidState);
@@ -933,26 +1154,46 @@ void loop() {
                 prevHorizonMode = horizonMode;
             }
 
+            // Базовое ручное управление. В обычном режиме значения 
+            // стиков напрямую становятся командами микшера.
             rollCmd     = normalizeAxis(rcChannels[0]);
             pitchCmd    = normalizeAxis(rcChannels[1]);
             yawCmd      = normalizeAxis(rcChannels[3]);
 
             if (horizonMode) {
+
+                // В режиме Horizon стики больше не управляют моторами напрямую.
+                // Они задают требуемый угол наклона аппарата,
+                // который становится заданием для внешнего Angle PID-регулятора.
+                targetRoll  = normalizeAngle(rcChannels[0]);
+                targetPitch = normalizeAngle(rcChannels[1]);
+
+                // Расчёт каскадной стабилизации: targetAngle; Angle PID; targetRate; Rate PID; rollCorrection / pitchCorrection
                 updateSensorState();
+
+                // Стик Yaw задаёт скорость изменения целевого курса.
+                // При отпущенном стике yawCmd == 0, поэтому targetYaw
+                // остаётся равным последнему заданному направлению.
+                targetYaw +=
+                    ((float)yawCmd / (float)AXIS_LIMIT) *
+                    YAW_STICK_RATE_DPS *
+                    imuDt;
+
+                if (targetYaw >= 360.0f) {
+                    targetYaw -= 360.0f;
+                }
+
+                if (targetYaw < 0.0f) {
+                    targetYaw += 360.0f;
+                }
+
                 stabOutput = calculateStabilization(sensorState);
 
-                // Roll: если стик отпущен — держим горизонт.
-                // Если пилот дал команду — не боремся со стиком.
-                //if (rollCmd == 0) {
+                // Выход каскадного стабилизатора заменяет ручные команды Roll/Pitch.
+                // После этого в QuadMixer поступают уже готовые исполнительные коррекции.
                     rollCmd = stabOutput.rollCmd;
-                //}
-
-                // Pitch: аналогично roll.
-                //if (pitchCmd == 0) {
                     pitchCmd = stabOutput.pitchCmd;
-                //}
-
-                // Yaw пока остается ручным.
+                    yawCmd = stabOutput.yawCmd;
             }
 
             // вызов микшера расчет целевых значений для моторного ядра
@@ -1014,5 +1255,4 @@ void loop() {
     // DShot-поток не останавливается.
     writeMotors();
 
-    //delay(1);
 }
