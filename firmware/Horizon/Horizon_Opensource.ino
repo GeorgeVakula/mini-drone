@@ -69,7 +69,7 @@ uint32_t lastLoopMicros = 0;
 #define TUNE_P_MIN  0.5f
 #define TUNE_P_MAX  10.0f
 #define TUNE_D_MIN  0.0f
-#define TUNE_D_MAX  1.0f
+#define TUNE_D_MAX  0.2f
 
 #define PID_TUNE_ANGLE_LOOP 1
 #define PID_TUNE_RATE_LOOP  2
